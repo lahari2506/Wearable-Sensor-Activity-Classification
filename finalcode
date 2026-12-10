@@ -1,0 +1,324 @@
+import os
+import re
+import warnings
+import numpy as np
+import pandas as pd
+from pathlib import Path
+from scipy.ndimage import median_filter
+from scipy.stats import skew, kurtosis
+
+warnings.filterwarnings("ignore")
+
+# Pipeline Configuration
+SEED = 888
+T, CH, FS, MF = 250, 23, 50, 9
+N_TREES = 350
+
+# EXACT 12 TARGET CLASSES
+TARGET_12_CLASSES = [
+    "standing",
+    "sitting",
+    "lying",
+    "walking",
+    "climbing_stairs",
+    "waist_bends",
+    "arm_elevation",
+    "knees_bending",
+    "cycling",
+    "jogging",
+    "running",
+    "jump_front_back"
+]
+
+OUT_DIR = "/kaggle/working" if os.path.exists("/kaggle/input") else "."
+os.makedirs(OUT_DIR, exist_ok=True)
+np.random.seed(SEED)
+
+# Tuned Frequency Bands (Hz)
+BANDS = [
+    (0.0, 0.45), (0.45, 1.05), (1.05, 1.95), (1.95, 3.15),
+    (3.15, 5.25), (5.25, 8.25), (8.25, 12.5), (12.5, 24.5)
+]
+
+def find_filepath(filename):
+    search_paths = [Path("/kaggle/input"), Path("/mnt/data"), Path(".")]
+    for path in search_paths:
+        if path.exists():
+            matches = list(path.rglob(filename))
+            if matches: return str(matches[0])
+    raise FileNotFoundError(f"Required file '{filename}' was not found.")
+
+TRAIN_PATH = find_filepath("train.csv")
+TEST_PATH = find_filepath("test.csv")
+SAMPLE_PATH = find_filepath("sample_submission.csv")
+
+def extract_sensor_headers(columns):
+    indexed_cols = []
+    for idx, col_name in enumerate(columns):
+        match = re.match(r"^t(\d+)_", str(col_name))
+        if match:
+            indexed_cols.append((int(match.group(1)), idx, str(col_name)))
+    indexed_cols.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in indexed_cols]
+
+def process_sensor_cube(file_path):
+    df_raw = pd.read_csv(file_path, dtype=str, low_memory=False)
+    target_cols = extract_sensor_headers(df_raw.columns)
+    
+    raw_series = pd.Series(df_raw[target_cols].to_numpy().ravel()).str.replace(",", ".", regex=False)
+    numeric_arr = pd.to_numeric(raw_series, errors="coerce").to_numpy(dtype=np.float64).copy()
+    numeric_arr[np.abs(numeric_arr) >= 9000] = np.nan
+    
+    cube_data = numeric_arr.reshape(len(df_raw), T, CH)
+    return df_raw, target_cols, cube_data
+
+train_df, sensor_cols, train_cube_raw = process_sensor_cube(TRAIN_PATH)
+test_df, _, test_cube_raw = process_sensor_cube(TEST_PATH)
+channel_labels = [col.split("_", 1)[1] for col in sensor_cols[:CH]]
+
+def interpolate_missing_signals(cube):
+    cleaned_cube = cube.copy()
+    time_points = np.arange(T)
+    nan_windows, nan_channels = np.where(np.isnan(cleaned_cube).any(axis=1))
+    
+    for w_idx, c_idx in zip(nan_windows, nan_channels):
+        sig = cleaned_cube[w_idx, :, c_idx]
+        valid_mask = np.isfinite(sig)
+        if valid_mask.any():
+            cleaned_cube[w_idx, :, c_idx] = np.interp(time_points, time_points[valid_mask], sig[valid_mask])
+        else:
+            cleaned_cube[w_idx, :, c_idx] = 0.0
+            
+    return cleaned_cube
+
+def apply_median_despiking(cube):
+    interpolated = interpolate_missing_signals(cube)
+    filtered = median_filter(interpolated, size=(1, MF, 1), mode="nearest")
+    return filtered.astype(np.float32)
+
+print("\nExecuting signal interpolation and median despiking...")
+Xtr = apply_median_despiking(train_cube_raw)
+Xte = apply_median_despiking(test_cube_raw)
+
+# Strict 12-Class Label Encoder
+raw_targets = train_df["target"].astype(str).str.strip()
+class_to_idx = {cls_name: idx for idx, cls_name in enumerate(TARGET_12_CLASSES)}
+idx_to_class = {idx: cls_name for idx, cls_name in enumerate(TARGET_12_CLASSES)}
+
+y_train = np.array([class_to_idx[t] for t in raw_targets], dtype=np.int64)
+n_classes = len(TARGET_12_CLASSES)
+
+TRIPLETS = [
+    [0, 1, 2], [5, 6, 7], [8, 9, 10], [11, 12, 13],
+    [14, 15, 16], [17, 18, 19], [20, 21, 22]
+]
+
+def extract_time_freq_features(signal_window):
+    feats = {}
+    centered = signal_window - signal_window.mean(axis=1, keepdims=True)
+    
+    feats["mean"] = signal_window.mean(axis=1)
+    feats["std"] = signal_window.std(axis=1)
+    feats["min"] = signal_window.min(axis=1)
+    feats["max"] = signal_window.max(axis=1)
+    feats["range"] = feats["max"] - feats["min"]
+    
+    for pct in [10, 25, 50, 75, 90]:
+        feats[f"p{pct}"] = np.percentile(signal_window, pct, axis=1)
+    feats["iqr"] = feats["p75"] - feats["p25"]
+    feats["rms"] = np.sqrt(np.mean(centered ** 2, axis=1))
+    
+    diff_sig = np.diff(signal_window, axis=1)
+    feats["mad"] = np.abs(diff_sig).mean(axis=1)
+    feats["dstd"] = diff_sig.std(axis=1)
+    feats["zcr"] = (np.diff(np.sign(centered), axis=1) != 0).mean(axis=1)
+    
+    feats["skew"] = np.nan_to_num(skew(signal_window, axis=1), nan=0.0)
+    feats["kurt"] = np.nan_to_num(kurtosis(signal_window, axis=1), nan=0.0)
+    
+    fft_spec = np.abs(np.fft.rfft(centered, axis=1)) ** 2
+    freq_grid = np.fft.rfftfreq(T, d=1 / FS)
+    total_power = fft_spec.sum(axis=1) + 1e-9
+    
+    for low_freq, high_freq in BANDS:
+        freq_mask = (freq_grid >= low_freq) & (freq_grid < high_freq)
+        feats[f"band_{low_freq}_{high_freq}"] = fft_spec[:, freq_mask].sum(axis=1) / total_power
+        
+    feats["dom_freq"] = freq_grid[fft_spec[:, 1:].argmax(axis=1) + 1]
+    prob_dist = fft_spec / total_power[:, None]
+    feats["sp_entropy"] = -(prob_dist * np.log(prob_dist + 1e-12)).sum(axis=1)
+    feats["log_energy"] = np.log(total_power)
+    
+    autocorr = np.fft.irfft(fft_spec, n=T, axis=1)
+    autocorr = autocorr / (autocorr[:, :1] + 1e-9)
+    min_lag, max_lag = int(0.2 * FS), int(2.5 * FS)
+    lag_segment = autocorr[:, min_lag:max_lag]
+    
+    feats["acf_peak"] = lag_segment.max(axis=1)
+    feats["acf_lag"] = (lag_segment.argmax(axis=1) + min_lag) / FS
+    return feats
+
+def build_tabular_dataset(cube_tensor):
+    feature_arrays = []
+    
+    for ch_idx in range(CH):
+        ch_feats = extract_time_freq_features(cube_tensor[:, :, ch_idx])
+        for f_vals in ch_feats.values():
+            feature_arrays.append(f_vals)
+            
+    for group_idx, triplet in enumerate(TRIPLETS):
+        sub_cube = cube_tensor[:, :, triplet]
+        magnitude = np.linalg.norm(sub_cube, axis=2)
+        mag_feats = extract_time_freq_features(magnitude)
+        for f_vals in mag_feats.values():
+            feature_arrays.append(f_vals)
+            
+        for axis_a, axis_b in [(0, 1), (0, 2), (1, 2)]:
+            sig_a = sub_cube[:, :, axis_a] - sub_cube[:, :, axis_a].mean(axis=1, keepdims=True)
+            sig_b = sub_cube[:, :, axis_b] - sub_cube[:, :, axis_b].mean(axis=1, keepdims=True)
+            denom = np.sqrt((sig_a ** 2).sum(axis=1) * (sig_b ** 2).sum(axis=1)) + 1e-9
+            feature_arrays.append((sig_a * sig_b).sum(axis=1) / denom)
+            
+    for g1, g2 in [(0, 1), (0, 4), (1, 4), (2, 5)]:
+        t1, t2 = TRIPLETS[g1], TRIPLETS[g2 if g2 < len(TRIPLETS) else 4]
+        e1 = np.linalg.norm(cube_tensor[:, :, t1], axis=2).std(axis=1) + 1e-6
+        e2 = np.linalg.norm(cube_tensor[:, :, t2], axis=2).std(axis=1) + 1e-6
+        feature_arrays.append(np.log(e1 / e2))
+        
+    X = np.column_stack(feature_arrays)
+    return np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
+
+print("Extracting physical time-frequency features...")
+Ftr = build_tabular_dataset(Xtr)
+Fte = build_tabular_dataset(Xte)
+print(f"Extracted feature matrix shape: {Ftr.shape}")
+
+# Feature Standardization
+mean_Ftr = Ftr.mean(axis=0)
+std_Ftr = Ftr.std(axis=0) + 1e-8
+Ftr_s = (Ftr - mean_Ftr) / std_Ftr
+Fte_s = (Fte - mean_Ftr) / std_Ftr
+
+# Pure NumPy Decision Tree Implementation
+class DecisionNode:
+    def __init__(self, feature=None, threshold=None, left=None, right=None, value=None):
+        self.feature = feature
+        self.threshold = threshold
+        self.left = left
+        self.right = right
+        self.value = value
+
+    def is_leaf_node(self):
+        return self.value is not None
+
+def entropy(y):
+    hist = np.bincount(y, minlength=n_classes)
+    ps = hist / len(y)
+    return -np.sum([p * np.log2(p) for p in ps if p > 0])
+
+class PureRandomForest:
+    def __init__(self, n_trees=350, max_depth=14, min_samples_split=2, max_features=0.25):
+        self.n_trees = n_trees
+        self.max_depth = max_depth
+        self.min_samples_split = min_samples_split
+        self.max_features = max_features
+        self.trees = []
+
+    def fit(self, X, y):
+        self.trees = []
+        n_samples, n_feats = X.shape
+        n_sub_feats = int(self.max_features * n_feats)
+        
+        for _ in range(self.n_trees):
+            idxs = np.random.choice(n_samples, size=int(0.88 * n_samples), replace=True)
+            tree = self._build_tree(X[idxs], y[idxs], depth=0, n_sub_feats=n_sub_feats)
+            self.trees.append(tree)
+
+    def _build_tree(self, X, y, depth, n_sub_feats):
+        n_samples, n_feats = X.shape
+        n_labels = len(np.unique(y))
+
+        if depth >= self.max_depth or n_labels == 1 or n_samples < self.min_samples_split:
+            leaf_val = np.bincount(y, minlength=n_classes) / len(y)
+            return DecisionNode(value=leaf_val)
+
+        feat_idxs = np.random.choice(n_feats, n_sub_feats, replace=False)
+        best_feat, best_thresh = self._best_split(X, y, feat_idxs)
+
+        if best_feat is None:
+            leaf_val = np.bincount(y, minlength=n_classes) / len(y)
+            return DecisionNode(value=leaf_val)
+
+        left_idxs = X[:, best_feat] <= best_thresh
+        right_idxs = ~left_idxs
+        left = self._build_tree(X[left_idxs], y[left_idxs], depth + 1, n_sub_feats)
+        right = self._build_tree(X[right_idxs], y[right_idxs], depth + 1, n_sub_feats)
+        return DecisionNode(feature=best_feat, threshold=best_thresh, left=left, right=right)
+
+    def _best_split(self, X, y, feat_idxs):
+        best_gain = -1
+        split_idx, split_thresh = None, None
+        parent_entropy = entropy(y)
+
+        for feat in feat_idxs:
+            X_column = X[:, feat]
+            thresholds = np.percentile(X_column, [25, 50, 75])
+            for thresh in thresholds:
+                gain = self._information_gain(y, X_column, thresh, parent_entropy)
+                if gain > best_gain:
+                    best_gain = gain
+                    split_idx = feat
+                    split_thresh = thresh
+
+        return split_idx, split_thresh
+
+    def _information_gain(self, y, X_column, threshold, parent_entropy):
+        left_idxs = X_column <= threshold
+        right_idxs = ~left_idxs
+        if len(y[left_idxs]) == 0 or len(y[right_idxs]) == 0:
+            return 0
+        n = len(y)
+        n_l, n_r = len(y[left_idxs]), len(y[right_idxs])
+        e_l, e_r = entropy(y[left_idxs]), entropy(y[right_idxs])
+        child_entropy = (n_l / n) * e_l + (n_r / n) * e_r
+        return parent_entropy - child_entropy
+
+    def predict_proba(self, X):
+        tree_preds = np.array([self._predict_tree(x, tree) for tree in self.trees for x in X])
+        tree_preds = tree_preds.reshape(self.n_trees, len(X), n_classes)
+        return tree_preds.mean(axis=0)
+
+    def _predict_tree(self, x, node):
+        if node.is_leaf_node():
+            return node.value
+        if x[node.feature] <= node.threshold:
+            return self._predict_tree(x, node.left)
+        return self._predict_tree(x, node.right)
+
+print("\nTraining Pure Random Forest Classifier on all 12 target classes...")
+rf = PureRandomForest(n_trees=N_TREES, max_depth=14, min_samples_split=2, max_features=0.25)
+rf.fit(Ftr_s, y_train)
+
+print("Predicting test records...")
+probas = rf.predict_proba(Fte_s)
+test_preds = probas.argmax(axis=1)
+predicted_labels = [idx_to_class[idx] for idx in test_preds]
+
+sample_sub = pd.read_csv(SAMPLE_PATH, dtype={"id": str})
+test_ids = test_df["id"].astype(str).reset_index(drop=True)
+sample_ids = sample_sub["id"].astype(str).reset_index(drop=True)
+
+test_keys = pd.DataFrame({"id": test_ids, "target": predicted_labels})
+test_keys["_occurrence"] = test_keys.groupby("id", sort=False).cumcount()
+
+sample_keys = pd.DataFrame({"id": sample_ids})
+sample_keys["_occurrence"] = sample_keys.groupby("id", sort=False).cumcount()
+
+submission = sample_keys.merge(test_keys, on=["id", "_occurrence"], how="left", sort=False, validate="one_to_one")[["id", "target"]]
+OUTPUT_PATH = os.path.join(OUT_DIR, "submission.csv")
+submission.to_csv(OUTPUT_PATH, index=False)
+
+print("\n" + "=" * 65)
+print("12-CLASS SUBMISSION GENERATED SUCCESSFULLY!")
+print("=" * 65)
+print(f"Saved submission to: {OUTPUT_PATH}")
