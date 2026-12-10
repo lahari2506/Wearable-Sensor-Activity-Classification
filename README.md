@@ -9,9 +9,6 @@ This project uses time-series data collected from wearable sensors to classify 1
 The objective is to extract meaningful features from sensor signals and build a classification model capable of identifying activities accurately.
 
 ## Repository Contents
-
-- `train/` – Training dataset
-- `test/` – Test dataset
 - `final_code` – Final model implementation
 - `submission.csv` – Predictions submitted to the Kaggle competition
 
